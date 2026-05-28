@@ -33,6 +33,6 @@ CLAUDE.md
 
 # Config with secrets
 .cw.json
-.worktrees
 
-.worktrees/
+# Internal docs (not for open source)
+open_source.md

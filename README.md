@@ -24,7 +24,7 @@ cw init
 
 ```bash
 cw up          # 启动 coding worker（使用 Claude Code CLI）
-cw up ducc     # 启动 ducc worker（使用 ducc CLI）
+cw up ducc     # 启动 ducc worker（内部扩展，需显式配置 ducc CLI）
 ```
 
 Worker 通过 pm2 管理，进程名格式为 `coding-worker-{目录名}` 或 `ducc-worker-{目录名}`。
@@ -99,7 +99,7 @@ CLI 路径优先级：环境变量 > 配置文件 > 默认值
 | CLI | 环境变量 | 配置字段 | 默认值 |
 |-----|---------|---------|--------|
 | Claude Code | `CC_CLI_PATH` | `cc_cli_path` | `claude` |
-| Ducc | `DUCC_CLI_PATH` | `ducc_cli_path` | 需显式配置 |
+| Ducc | `DUCC_CLI_PATH` | `ducc_cli_path` | 需显式配置（内部扩展） |
 
 ## 环境变量
 
