@@ -1,0 +1,38 @@
+# Binaries
+/cw
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test
+*.test
+*.out
+coverage.txt
+
+# Go
+vendor/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# OMC / Claude Code
+.omc/
+.worktrees/
+.claude/
+CLAUDE.md
+
+# Config with secrets
+.cw.json
+.worktrees
+
+.worktrees/
