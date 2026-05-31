@@ -16,9 +16,13 @@ var upCmd = &cobra.Command{
 }
 
 var upSlots int
+var upTimeout int
+var upRetry int
 
 func init() {
 	upCmd.Flags().IntVarP(&upSlots, "slots", "s", 0, "Worker 并发槽数（默认 2）")
+	upCmd.Flags().IntVarP(&upTimeout, "timeout", "t", 0, "无消息超时时间（分钟，默认 5）")
+	upCmd.Flags().IntVarP(&upRetry, "retry", "r", 0, "超时重试次数（默认 3）")
 	rootCmd.AddCommand(upCmd)
 }
 
@@ -91,6 +95,12 @@ func runUp(cmd *cobra.Command, args []string) {
 	}
 	if upSlots > 0 {
 		workerArgs = append(workerArgs, "--slots", fmt.Sprintf("%d", upSlots))
+	}
+	if upTimeout > 0 {
+		workerArgs = append(workerArgs, "--timeout", fmt.Sprintf("%d", upTimeout))
+	}
+	if upRetry > 0 {
+		workerArgs = append(workerArgs, "--retry", fmt.Sprintf("%d", upRetry))
 	}
 
 	fmt.Printf("  %s %s\n", highlight.Render("⟳"), fmt.Sprintf("正在启动 worker (%s, slots: %d)...", brand.Render(pm2Name), resolveSlots()))

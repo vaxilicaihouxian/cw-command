@@ -12,6 +12,7 @@ import (
 
 	claudecode "github.com/severity1/claude-agent-sdk-go"
 	hatchet "github.com/hatchet-dev/hatchet/sdks/go"
+	"github.com/hatchet-dev/hatchet/pkg/client/types"
 	"github.com/spf13/cobra"
 )
 
@@ -22,9 +23,13 @@ var workerCmd = &cobra.Command{
 }
 
 var workerSlots int
+var workerTimeout int
+var workerRetry int
 
 func init() {
 	workerCmd.Flags().IntVarP(&workerSlots, "slots", "s", 0, "Worker 并发槽数（默认 2）")
+	workerCmd.Flags().IntVarP(&workerTimeout, "timeout", "t", 0, "无消息超时时间（分钟，默认 5）")
+	workerCmd.Flags().IntVarP(&workerRetry, "retry", "r", 0, "超时重试次数（默认 3）")
 	rootCmd.AddCommand(workerCmd)
 }
 
@@ -43,6 +48,9 @@ func runWorker(cmd *cobra.Command, args []string) {
 	fmt.Printf("  %s %s\n", highlight.Render("⟳"), infoLine("启动 worker", fmt.Sprintf("cli: %s", cliPath)))
 	fmt.Printf("  %s\n", infoLine("Worker name", workerName))
 	fmt.Printf("  %s\n", infoLine("Workflow name", workflowName))
+	fmt.Printf("  %s\n", infoLine("DEBUG_MODE", os.Getenv("DEBUG_MODE")))
+	fmt.Printf("  %s\n", infoLine("Timeout", fmt.Sprintf("%d min", resolveTimeout())))
+	fmt.Printf("  %s\n", infoLine("Retry", fmt.Sprintf("%d", resolveRetry())))
 
 	client, err := newHatchedClient()
 	if err != nil {
@@ -52,11 +60,11 @@ func runWorker(cmd *cobra.Command, args []string) {
 
 	// 注册 coding-task-workflow: prepare → execute → commit
 	// 和 coding-worker TS 实现一致，worker 名 = workflow 名
-	codingWorkflow := client.NewWorkflow(workflowName)
+	codingWorkflow := client.NewWorkflow(workflowName, hatchet.WithWorkflowStickyStrategy(types.StickyStrategy_HARD))
 
 	prepareTask := codingWorkflow.NewTask("prepare", func(ctx hatchet.Context, input taskInput) (prepareOutput, error) {
 		return doPrepare(ctx, input)
-	}, hatchet.WithExecutionTimeout(5*time.Minute), hatchet.WithScheduleTimeout(10*time.Minute))
+	}, hatchet.WithExecutionTimeout(5*time.Minute), hatchet.WithScheduleTimeout(10*time.Hour))
 
 	executeTask := codingWorkflow.NewTask("execute", func(ctx hatchet.Context, input taskInput) (executeOutput, error) {
 		return doExecute(ctx, input, cliPath)
@@ -64,7 +72,7 @@ func runWorker(cmd *cobra.Command, args []string) {
 
 	codingWorkflow.NewTask("commit", func(ctx hatchet.Context, input taskInput) (commitOutput, error) {
 		return doCommit(ctx, input, client, workflowName)
-	}, hatchet.WithParents(executeTask), hatchet.WithExecutionTimeout(5*time.Minute), hatchet.WithScheduleTimeout(10*time.Minute))
+	}, hatchet.WithParents(executeTask), hatchet.WithExecutionTimeout(5*time.Minute), hatchet.WithScheduleTimeout(10*time.Hour))
 
 	// 创建 worker 并注册工作流
 	slots := resolveWorkerSlots()
@@ -90,19 +98,20 @@ type taskInput struct {
 }
 
 type prepareOutput struct {
-	WorkDir    string `json:"workDir"`
-	Branch     string `json:"branch"`
-	IsWorktree bool   `json:"isWorktree"`
+	WorkDir      string `json:"workDir"`
+	Branch       string `json:"branch"`
+	IsWorktree   bool   `json:"isWorktree"`
+	BaseCommitID string `json:"baseCommitId,omitempty"`
 }
 
 type executeOutput struct {
-	WorkDir      string      `json:"workDir"`
-	Mode         string      `json:"mode"`
-	Result       string      `json:"result"`
-	LastClaudeMsg string     `json:"lastClaudeMsg"`
-	Steps        []stepEntry `json:"steps"`
-	SessionID    string      `json:"sessionId,omitempty"`
-	Model        string      `json:"model,omitempty"`
+	WorkDir       string      `json:"workDir"`
+	Mode          string      `json:"mode"`
+	Result        string      `json:"result"`
+	LastClaudeMsg string      `json:"lastClaudeMsg"`
+	Steps         []stepEntry `json:"steps"`
+	SessionID     string      `json:"sessionId,omitempty"`
+	Model         string      `json:"model,omitempty"`
 	// ralplan mode only
 	Plan      string      `json:"plan,omitempty"`
 	PlanSteps []stepEntry `json:"planSteps,omitempty"`
@@ -127,6 +136,12 @@ func doPrepare(ctx hatchet.Context, input taskInput) (prepareOutput, error) {
 		ctx.Log("[Prepare] not a git repo, skipping worktree isolation")
 		return prepareOutput{WorkDir: baseDir, IsWorktree: false}, nil
 	}
+
+	// 记录当前 HEAD commit ID（用于后续判断 execute 阶段是否已 commit）
+	headCmd := exec.Command("git", "rev-parse", "HEAD")
+	headCmd.Dir = baseDir
+	headOut, _ := headCmd.Output()
+	baseCommitID := strings.TrimSpace(string(headOut))
 
 	branch := fmt.Sprintf("coding-%d-%s", time.Now().Unix(), randomSuffix())
 	worktreeDir := filepath.Join(baseDir, ".worktrees", branch)
@@ -154,8 +169,8 @@ func doPrepare(ctx hatchet.Context, input taskInput) (prepareOutput, error) {
 		}
 	}
 
-	ctx.Log("[Prepare] worktree created: branch=" + branch)
-	return prepareOutput{WorkDir: worktreeDir, Branch: branch, IsWorktree: true}, nil
+	ctx.Log("[Prepare] worktree created: branch=" + branch + ", baseCommit=" + baseCommitID)
+	return prepareOutput{WorkDir: worktreeDir, Branch: branch, IsWorktree: true, BaseCommitID: baseCommitID}, nil
 }
 
 func doExecute(ctx hatchet.Context, input taskInput, cliPath string) (executeOutput, error) {
@@ -173,7 +188,7 @@ func doExecute(ctx hatchet.Context, input taskInput, cliPath string) (executeOut
 	ctx.Log("[Execute] mode=" + mode + ", workDir=" + prep.WorkDir)
 
 	if mode == "autopilot" {
-		result, err := runClaude(cliPath, prep.WorkDir, "/autopilot "+task, ctx)
+		result, err := runClaudeWithWatchdog(cliPath, prep.WorkDir, "/autopilot "+task, ctx)
 		if err != nil {
 			ctx.Log("[Execute] autopilot failed: " + err.Error())
 			return executeOutput{}, err
@@ -183,29 +198,29 @@ func doExecute(ctx hatchet.Context, input taskInput, cliPath string) (executeOut
 
 	// ralplan: plan first, then resume session to execute
 	ctx.Log("[Execute] ralplan — planning")
-	planResult, err := runClaude(cliPath, prep.WorkDir, "/ralplan "+task, ctx)
+	planResult, err := runClaudeWithWatchdog(cliPath, prep.WorkDir, "/ralplan "+task, ctx)
 	if err != nil {
 		ctx.Log("[Execute] ralplan plan failed: " + err.Error())
 		return executeOutput{}, err
 	}
 
 	ctx.Log("[Execute] ralplan — executing (resuming session " + planResult.SessionID + ")")
-	execResult, err := runClaudeResume(cliPath, prep.WorkDir, planResult.SessionID, "/team ralph 按你规划的去实现吧！", ctx)
+	execResult, err := runClaudeResumeWithWatchdog(cliPath, prep.WorkDir, planResult.SessionID, "/team ralph 按你规划的去实现吧！", ctx)
 	if err != nil {
 		ctx.Log("[Execute] ralplan execute failed: " + err.Error())
 		return executeOutput{}, err
 	}
 
 	return executeOutput{
-		WorkDir:      prep.WorkDir,
-		Mode:         "ralplan",
-		Plan:         planResult.Summary,
-		PlanSteps:    planResult.Steps,
-		Result:       execResult.Summary,
+		WorkDir:       prep.WorkDir,
+		Mode:          "ralplan",
+		Plan:          planResult.Summary,
+		PlanSteps:     planResult.Steps,
+		Result:        execResult.Summary,
 		LastClaudeMsg: execResult.LastClaudeMsg,
-		Steps:        execResult.Steps,
-		SessionID:    execResult.SessionID,
-		Model:        execResult.Model,
+		Steps:         execResult.Steps,
+		SessionID:     execResult.SessionID,
+		Model:         execResult.Model,
 	}, nil
 }
 
@@ -236,7 +251,28 @@ func doCommit(ctx hatchet.Context, input taskInput, hatchetClient *hatchet.Clien
 		statusCmd.Dir = workDir
 		status, _ := statusCmd.Output()
 		if len(status) == 0 {
-			ctx.Log("[Commit] no changes to commit on branch " + prep.Branch)
+			// 检查 execute 阶段是否已经自行 commit（HEAD 比 baseCommitID 新）
+			if prep.BaseCommitID != "" {
+				headCmd := exec.Command("git", "rev-parse", "HEAD")
+				headCmd.Dir = workDir
+				headOut, _ := headCmd.Output()
+				currentHead := strings.TrimSpace(string(headOut))
+				if currentHead != prep.BaseCommitID {
+					committed = true
+					ctx.Log("[Commit] execute phase already committed, HEAD=" + currentHead[:min(len(currentHead), 8)] + " (base=" + prep.BaseCommitID[:min(len(prep.BaseCommitID), 8)] + ")")
+				} else {
+					ctx.Log("[Commit] no changes to commit on branch " + prep.Branch)
+				}
+			} else {
+				ctx.Log("[Commit] no changes to commit on branch " + prep.Branch)
+			}
+			debugLog(ctx, "[Commit] workDir="+workDir)
+			// 检查是否存在嵌套 worktree（Claude Code 可能内部创建）
+			nestedWT := exec.Command("git", "worktree", "list")
+			nestedWT.Dir = workDir
+			if wtOut, err := nestedWT.Output(); err == nil {
+				debugLog(ctx, "[Commit] worktree list: "+strings.TrimSpace(string(wtOut)))
+			}
 		} else {
 			ctx.Log("[Commit] committing changes on branch " + prep.Branch)
 			cmd := exec.Command("git", "add", "-A")
@@ -317,17 +353,101 @@ type stepEntry struct {
 }
 
 type claudeResult struct {
-	Steps        []stepEntry `json:"steps"`
-	Summary      string      `json:"summary"`
-	LastClaudeMsg string     `json:"lastClaudeMsg"`
-	SessionID    string      `json:"sessionId,omitempty"`
-	Model        string      `json:"model,omitempty"`
+	Steps         []stepEntry `json:"steps"`
+	Summary       string      `json:"summary"`
+	LastClaudeMsg string      `json:"lastClaudeMsg"`
+	SessionID     string      `json:"sessionId,omitempty"`
+	Model         string      `json:"model,omitempty"`
+}
+
+var errWatchdogTimeout = errors.New("watchdog: no messages received within timeout")
+
+func runClaudeWithWatchdog(cliPath, workDir, prompt string, ctx hatchet.Context) (*claudeResult, error) {
+	maxRetry := resolveRetry()
+
+	result, err := runClaude(cliPath, workDir, prompt, ctx)
+	if err == nil {
+		return result, nil
+	}
+	if !errors.Is(err, errWatchdogTimeout) {
+		return nil, err
+	}
+
+	sessionID := ""
+	if result != nil {
+		sessionID = result.SessionID
+	}
+	if sessionID == "" {
+		ctx.Log("[Watchdog] timeout but no session ID available, cannot resume")
+		return nil, fmt.Errorf("watchdog timeout without session ID: %w", err)
+	}
+
+	for attempt := 1; attempt <= maxRetry; attempt++ {
+		ctx.Log(fmt.Sprintf("[Watchdog] retry %d/%d, resuming session %s", attempt, maxRetry, sessionID))
+		result, err = runClaudeResume(cliPath, workDir, sessionID, "继续执行", ctx)
+		if err == nil {
+			return result, nil
+		}
+		if !errors.Is(err, errWatchdogTimeout) {
+			return nil, err
+		}
+		if result != nil && result.SessionID != "" {
+			sessionID = result.SessionID
+		}
+	}
+
+	ctx.Log(fmt.Sprintf("[Watchdog] all %d retries exhausted", maxRetry))
+	return nil, fmt.Errorf("watchdog: exhausted %d retries, last session: %s", maxRetry, sessionID)
+}
+
+func runClaudeResumeWithWatchdog(cliPath, workDir, sessionID, prompt string, ctx hatchet.Context) (*claudeResult, error) {
+	maxRetry := resolveRetry()
+
+	result, err := runClaudeResume(cliPath, workDir, sessionID, prompt, ctx)
+	if err == nil {
+		return result, nil
+	}
+	if !errors.Is(err, errWatchdogTimeout) {
+		return nil, err
+	}
+
+	if result != nil && result.SessionID != "" {
+		sessionID = result.SessionID
+	}
+
+	for attempt := 1; attempt <= maxRetry; attempt++ {
+		ctx.Log(fmt.Sprintf("[Watchdog] retry %d/%d, resuming session %s", attempt, maxRetry, sessionID))
+		result, err = runClaudeResume(cliPath, workDir, sessionID, "继续执行", ctx)
+		if err == nil {
+			return result, nil
+		}
+		if !errors.Is(err, errWatchdogTimeout) {
+			return nil, err
+		}
+		if result != nil && result.SessionID != "" {
+			sessionID = result.SessionID
+		}
+	}
+
+	ctx.Log(fmt.Sprintf("[Watchdog] all %d retries exhausted", maxRetry))
+	return nil, fmt.Errorf("watchdog: exhausted %d retries, last session: %s", maxRetry, sessionID)
+}
+
+func getCliVersion(cliPath string) string {
+	out, err := exec.Command(cliPath, "--version").Output()
+	if err != nil {
+		return "unknown"
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func runClaude(cliPath, workDir, prompt string, ctx hatchet.Context) (*claudeResult, error) {
-	ctx.Log("[runClaude] starting, cliPath=" + cliPath + ", workDir=" + workDir)
+	ctx.Log("[runClaude] starting, cliPath=" + cliPath + ", workDir=" + workDir + ", version=" + getCliVersion(cliPath))
 
 	cliCtx := ctx
+	queryCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	opts := []claudecode.Option{
 		claudecode.WithPermissionMode(permissionMode()),
 		claudecode.WithCwd(workDir),
@@ -338,7 +458,7 @@ func runClaude(cliPath, workDir, prompt string, ctx hatchet.Context) (*claudeRes
 		}),
 	}
 
-	iterator, err := claudecode.Query(context.Background(), prompt, opts...)
+	iterator, err := claudecode.Query(queryCtx, prompt, opts...)
 	if err != nil {
 		ctx.Log("[runClaude] Query failed: " + err.Error())
 		return nil, fmt.Errorf("启动 CLI 失败: %w", err)
@@ -346,13 +466,17 @@ func runClaude(cliPath, workDir, prompt string, ctx hatchet.Context) (*claudeRes
 	defer iterator.Close()
 
 	ctx.Log("[runClaude] Query started, draining output...")
-	return drainClaudeOutput(iterator, ctx)
+	timeout := time.Duration(resolveTimeout()) * time.Minute
+	return drainClaudeOutput(iterator, ctx, cancel, timeout)
 }
 
 func runClaudeResume(cliPath, workDir, sessionID, prompt string, ctx hatchet.Context) (*claudeResult, error) {
-	ctx.Log("[runClaudeResume] starting, cliPath=" + cliPath + ", workDir=" + workDir + ", sessionId=" + sessionID)
+	ctx.Log("[runClaudeResume] starting, cliPath=" + cliPath + ", workDir=" + workDir + ", sessionId=" + sessionID + ", version=" + getCliVersion(cliPath))
 
 	cliCtx := ctx
+	queryCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	opts := []claudecode.Option{
 		claudecode.WithPermissionMode(permissionMode()),
 		claudecode.WithCwd(workDir),
@@ -364,7 +488,7 @@ func runClaudeResume(cliPath, workDir, sessionID, prompt string, ctx hatchet.Con
 		}),
 	}
 
-	iterator, err := claudecode.Query(context.Background(), prompt, opts...)
+	iterator, err := claudecode.Query(queryCtx, prompt, opts...)
 	if err != nil {
 		ctx.Log("[runClaudeResume] Query failed: " + err.Error())
 		return nil, fmt.Errorf("启动 CLI 失败: %w", err)
@@ -372,10 +496,11 @@ func runClaudeResume(cliPath, workDir, sessionID, prompt string, ctx hatchet.Con
 	defer iterator.Close()
 
 	ctx.Log("[runClaudeResume] Query started, draining output...")
-	return drainClaudeOutput(iterator, ctx)
+	timeout := time.Duration(resolveTimeout()) * time.Minute
+	return drainClaudeOutput(iterator, ctx, cancel, timeout)
 }
 
-func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context) (*claudeResult, error) {
+func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context, cancel context.CancelFunc, timeout time.Duration) (*claudeResult, error) {
 	var steps []stepEntry
 	var stepCount int
 	var sessionID string
@@ -387,6 +512,16 @@ func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context)
 		steps = append(steps, stepEntry{Step: stepCount, Type: typ, Content: content})
 	}
 
+	// watchdog timer: cancel context if no messages within timeout
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	timedOut := false
+	go func() {
+		<-timer.C
+		timedOut = true
+		cancel()
+	}()
+
 	for {
 		msg, err := iterator.Next(context.Background())
 		if errors.Is(err, claudecode.ErrNoMoreMessages) {
@@ -394,11 +529,24 @@ func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context)
 			break
 		}
 		if err != nil {
-			debugLog(ctx, "[drainClaudeOutput] iterator error: " + err.Error())
+			if timedOut {
+				ctx.Log(fmt.Sprintf("[Watchdog] timeout after %v with no messages, sessionID=%s", timeout, sessionID))
+				return &claudeResult{Steps: steps, Summary: "", LastClaudeMsg: lastClaudeMsg, SessionID: sessionID, Model: model}, errWatchdogTimeout
+			}
+			debugLog(ctx, "[drainClaudeOutput] iterator error: "+err.Error())
 			return nil, fmt.Errorf("执行中断: %w", err)
 		}
 
-		debugLog(ctx, "[drainClaudeOutput] received message type: " + fmt.Sprintf("%T", msg))
+		// reset watchdog timer on each message
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(timeout)
+
+		debugLog(ctx, "[drainClaudeOutput] received message type: "+fmt.Sprintf("%T", msg))
 
 		if msg == nil {
 			debugLog(ctx, "[drainClaudeOutput] received nil message, skipping")
@@ -422,20 +570,30 @@ func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context)
 					result = fmt.Sprintf("%v", v)
 				}
 				addStep("result", result)
+				ctx.Log("[System] success")
+			} else {
+				ctx.Log("[System] subtype=" + m.Subtype)
 			}
 
 		case *claudecode.AssistantMessage:
 			for _, block := range m.Content {
 				switch b := block.(type) {
 				case *claudecode.TextBlock:
-					addStep("thinking", b.Text)
+					addStep("text", b.Text)
 					ctx.Log("[Claude] " + b.Text)
 					lastClaudeMsg = b.Text
 				case *claudecode.ThinkingBlock:
 					addStep("thinking", b.Thinking)
+					debugLog(ctx, "[Thinking] "+truncate(b.Thinking, 500))
 				case *claudecode.ToolUseBlock:
 					addStep("tool_call", "调用工具: "+b.Name)
 					ctx.Log("[Tool] " + b.Name)
+				case *claudecode.ToolResultBlock:
+					raw := truncate(fmt.Sprintf("%v", b.Content), 500)
+					addStep("tool_result", raw)
+					ctx.Log("[ToolResult] " + truncate(raw, 200))
+				default:
+					debugLog(ctx, "[ContentBlock] unknown type: "+fmt.Sprintf("%T: %v", block, block))
 				}
 			}
 
@@ -454,21 +612,42 @@ func drainClaudeOutput(iterator claudecode.MessageIterator, ctx hatchet.Context)
 				}
 				addStep("tool_result", raw)
 				ctx.Log("[ToolResult] " + truncate(raw, 200))
+			} else {
+				debugLog(ctx, "[User] non-tool message: "+truncate(fmt.Sprintf("%v", m.Content), 200))
 			}
 
 		case *claudecode.ResultMessage:
 			if m.IsError {
+				ctx.Log("[Result] error: " + fmt.Sprintf("%v", m.Result))
 				return nil, fmt.Errorf("执行出错: %v", m.Result)
 			}
 			sessionID = m.SessionID
+			costInfo := ""
+			if m.TotalCostUSD != nil {
+				costInfo = fmt.Sprintf(", cost=$%.4f", *m.TotalCostUSD)
+			}
+			ctx.Log(fmt.Sprintf("[Result] completed, turns=%d, duration=%dms%s", m.NumTurns, m.DurationMs, costInfo))
+
+		case *claudecode.RateLimitEventMessage:
+			if !m.IsAllowed() {
+				ctx.Log("[RateLimit] throttled: " + m.RateLimitInfo.Status)
+			} else {
+				debugLog(ctx, "[RateLimit] ok")
+			}
+
+		case *claudecode.StreamEvent:
+			debugLog(ctx, "[StreamEvent] "+fmt.Sprintf("%v", m.Event))
+
+		default:
+			debugLog(ctx, "[Unknown] "+fmt.Sprintf("%T: %v", msg, msg))
 		}
 	}
 
 	explicitResult := joinStepContent(steps, "result")
-	thinkingSummary := joinStepContent(steps, "thinking")
+	textSummary := joinStepContent(steps, "text")
 	summary := explicitResult
 	if summary == "" {
-		summary = thinkingSummary
+		summary = textSummary
 	}
 
 	return &claudeResult{Steps: steps, Summary: summary, LastClaudeMsg: lastClaudeMsg, SessionID: sessionID, Model: model}, nil

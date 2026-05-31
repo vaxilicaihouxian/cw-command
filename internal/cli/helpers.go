@@ -177,6 +177,44 @@ func resolveWorkerSlots() int {
 	return getSlots()
 }
 
+func getTimeout() int {
+	if s := os.Getenv("CODING_WORKER_TIMEOUT"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	if n := viper.GetInt("timeout"); n > 0 {
+		return n
+	}
+	return 5
+}
+
+func resolveTimeout() int {
+	if workerTimeout > 0 {
+		return workerTimeout
+	}
+	return getTimeout()
+}
+
+func getRetry() int {
+	if s := os.Getenv("CODING_WORKER_RETRY"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	if n := viper.GetInt("retry"); n > 0 {
+		return n
+	}
+	return 3
+}
+
+func resolveRetry() int {
+	if workerRetry > 0 {
+		return workerRetry
+	}
+	return getRetry()
+}
+
 func isDucc(args []string) bool {
 	return len(args) > 0 && args[0] == "ducc"
 }
